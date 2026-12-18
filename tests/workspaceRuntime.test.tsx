@@ -13,6 +13,7 @@ const host = vi.hoisted(() => ({
   writeError: undefined as string | undefined,
   metadataByRoot: {} as Partial<Record<string, Array<{ id: string; label: string; view: "markdown" | "markdown-tabs" | "table" | "table-tabs" }>>>,
   snapshotsByRoot: {} as Partial<Record<string, Record<string, { contents: string; updatedAt: number }>>>,
+  delayedSource: undefined as Promise<{ contents: string; updatedAt: number }> | undefined,
   pendingMetadataByRoot: {} as Partial<Record<string, Promise<Array<{ id: string; label: string; view: "markdown" | "markdown-tabs" | "table" | "table-tabs" }>>>>,
   pendingWatchByRoot: {} as Partial<Record<string, Promise<void>>>,
   metadataErrorRoots: new Set<string>(),
@@ -30,6 +31,7 @@ const invoke = vi.hoisted(() => vi.fn(async (command: string, args?: Record<stri
   if (command === "read_configured_markdown_source") {
     const root = String(args?.workspaceRoot ?? "");
     const source = String(args?.source ?? "");
+    if (source === "other" && host.delayedSource) return host.delayedSource;
     return host.snapshotsByRoot[root]?.[source] ?? { contents: "# Notes", updatedAt: 1 };
   }
   if (command === "start_configured_markdown_watch") {
@@ -80,6 +82,7 @@ describe("connected Slate workspace controls", () => {
     host.writeError = undefined;
     host.metadataByRoot = {};
     host.snapshotsByRoot = {};
+    host.delayedSource = undefined;
     host.pendingMetadataByRoot = {};
     host.pendingWatchByRoot = {};
     host.metadataErrorRoots.clear();
@@ -89,6 +92,58 @@ describe("connected Slate workspace controls", () => {
   afterEach(() => {
     cleanup();
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+  });
+
+  function launch(other: string, notes = "# Overview\n# 📦 — dELIVERIES\nParcel") {
+    host.metadataByRoot["/sample"] = [
+      { id: "notes", label: "Notes", view: "markdown-tabs" },
+      { id: "other", label: "Other", view: "table-tabs" },
+      { id: "plain", label: "Plain", view: "markdown" },
+    ];
+    host.snapshotsByRoot["/sample"] = {
+      notes: { contents: notes, updatedAt: 1 },
+      other: { contents: other, updatedAt: 1 },
+      plain: { contents: "# Deliveries", updatedAt: 1 },
+    };
+    render(<WorkshopToolView initialSection="Deliveries" workspaceRoot="/sample" requestWorkspaceRoot={vi.fn()} />);
+  }
+
+  it("opens a unique decorated tab once with no extra reads", async () => {
+    launch("# Other");
+    expect((await screen.findByRole("tab", { name: /deliveries/i })).getAttribute("aria-selected")).toBe("true");
+    expect(invoke.mock.calls.filter(([command]) => command === "read_configured_markdown_source")).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: /‹ Slate/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Notes" }));
+    expect(screen.getByRole("tab", { name: "Overview" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it.each([
+    ["# Deliveries", "# Deliveries", "More than one"],
+    ["# Other", "# Deliveries\n# 📦 Deliveries", "More than one"],
+    ["# Other", "# Past deliveries\n## Deliveries\n# Deliveries soon", "couldn't find"],
+  ])("leaves the picker available for %s and %s", async (other, notes, message) => {
+    launch(other, notes);
+    expect((await screen.findByRole("alert")).textContent).toContain(message);
+    expect(screen.getByRole("button", { name: "Open Notes" })).toBeTruthy();
+  });
+
+  it.each(["navigate", "fail", "duplicate"])("waits for slow reads and respects %s", async (action) => {
+    let finish!: () => void;
+    host.delayedSource = new Promise((resolve, reject) => {
+      finish = () => action === "fail" ? reject(new Error("unavailable")) :
+        resolve({ contents: action === "duplicate" ? "# Deliveries" : "# Other", updatedAt: 1 });
+    });
+    launch("");
+    const open = await screen.findByRole("button", { name: "Open Notes" });
+    if (action === "navigate") {
+      fireEvent.click(open);
+      fireEvent.click(screen.getByRole("button", { name: /‹ Slate/ }));
+    }
+    finish();
+    await waitFor(() => expect(host.sourceChangeListeners).toHaveLength(1));
+    expect(screen.getByRole("button", { name: "Open Notes" })).toBeTruthy();
+    if (action === "navigate") expect(screen.queryByRole("alert")).toBeNull();
+    else expect(screen.getByText(action === "fail" ? /couldn't check/ : /More than one/)).toBeTruthy();
   });
 
   it("acknowledges a folder request while waiting for the host to apply it", () => {
